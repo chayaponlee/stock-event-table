@@ -68,3 +68,15 @@ readonly_config.json
 
 # Logs
 *.log
+
+# Specifics
+CLAUDE.md
+config.json
+gui_app.py
+pyproject.toml
+README.md
+stock_app.db
+*.ipynb
+test_setup.py
+uv.lock
+*.csv
