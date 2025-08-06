@@ -313,21 +313,43 @@ class StockDataManager:
                 logger.info(f"No new data available for {ticker}")
                 return True
             
+            # Get the last closing price from database for return calculation
+            with sqlite3.connect(self.db.db_path) as conn:
+                cursor = conn.execute('''
+                    SELECT close_price FROM stock_data 
+                    WHERE ticker = ? AND date = ?
+                ''', (ticker.upper(), last_date))
+                last_price_result = cursor.fetchone()
+                last_close_price = last_price_result[0] if last_price_result else None
+            
             # Get historical data for Z-score calculation (last year)
             hist_year = self.get_stock_data_from_db(ticker, days_back=365)
             if hist_year is not None and len(hist_year) > 0:
-                returns_series = pd.concat([hist_year['daily_return'], hist['Close'].pct_change()])
+                # Use existing historical returns for mean/std
+                returns_series = hist_year['daily_return'].dropna()
                 mean_return = returns_series.mean()
                 std_return = returns_series.std()
             else:
                 # Fallback: use recent data for calculation
                 recent_hist = stock.history(period="1y")
-                recent_returns = recent_hist['Close'].pct_change()
+                recent_returns = recent_hist['Close'].pct_change().dropna()
                 mean_return = recent_returns.mean()
                 std_return = recent_returns.std()
             
-            # Calculate returns and Z-scores for new data
-            hist['daily_return'] = hist['Close'].pct_change()
+            # Calculate returns manually using previous day's close
+            if last_close_price is not None:
+                # Create a series with last close price + new data for proper pct_change
+                extended_closes = pd.concat([
+                    pd.Series([last_close_price], index=[last_date]), 
+                    hist['Close']
+                ])
+                returns = extended_closes.pct_change().iloc[1:]  # Skip the first NaN
+                hist['daily_return'] = returns
+            else:
+                # Fallback if we can't get last price
+                hist['daily_return'] = hist['Close'].pct_change()
+            
+            # Calculate Z-scores
             hist['z_score'] = (hist['daily_return'] - mean_return) / std_return
             
             # Insert new data
@@ -641,6 +663,95 @@ class StockDataManager:
         
         logger.info("Initial setup completed")
     
+    def fix_null_values(self, ticker: str = None):
+        """Fix existing NULL/NaN values in daily_return and z_score columns"""
+        try:
+            # Get tickers to process
+            if ticker:
+                tickers = [ticker.upper()]
+            else:
+                tickers = self.get_watchlist()
+            
+            logger.info(f"Fixing NULL values for {len(tickers)} tickers")
+            
+            for tick in tickers:
+                logger.info(f"Processing NULL fixes for {tick}")
+                
+                # Get all data for this ticker, ordered by date
+                with sqlite3.connect(self.db.db_path) as conn:
+                    query = '''
+                        SELECT date, close_price, daily_return, z_score
+                        FROM stock_data 
+                        WHERE ticker = ?
+                        ORDER BY date
+                    '''
+                    df = pd.read_sql_query(query, conn, params=(tick,))
+                
+                if df.empty:
+                    logger.info(f"No data found for {tick}")
+                    continue
+                
+                # Convert date column to datetime for proper sorting
+                df['date'] = pd.to_datetime(df['date'])
+                df = df.sort_values('date')
+                
+                # Recalculate daily returns
+                df['daily_return_new'] = df['close_price'].pct_change()
+                
+                # Calculate rolling Z-scores using the same window as config
+                window = self.config['data_settings']['rolling_window_days']
+                returns_series = df['daily_return_new'].dropna()
+                df['z_score_new'] = self.calculate_rolling_zscore(returns_series, window=window)
+                
+                # Find records that need updating (NULL or significantly different)
+                updates_needed = []
+                for idx, row in df.iterrows():
+                    date_val = row['date'].date()
+                    old_return = row['daily_return']
+                    old_zscore = row['z_score']
+                    new_return = row['daily_return_new']
+                    new_zscore = row['z_score_new']
+                    
+                    # Check if we need to update this record
+                    update_needed = False
+                    
+                    # Update if daily_return is NULL or NaN
+                    if pd.isna(old_return) and not pd.isna(new_return):
+                        update_needed = True
+                    
+                    # Update if z_score is NULL or NaN  
+                    if pd.isna(old_zscore) and not pd.isna(new_zscore):
+                        update_needed = True
+                    
+                    if update_needed:
+                        updates_needed.append((
+                            float(new_return) if not pd.isna(new_return) else None,
+                            float(new_zscore) if not pd.isna(new_zscore) else None,
+                            tick,
+                            date_val
+                        ))
+                
+                # Apply updates
+                if updates_needed:
+                    logger.info(f"Updating {len(updates_needed)} records for {tick}")
+                    with sqlite3.connect(self.db.db_path) as conn:
+                        conn.executemany('''
+                            UPDATE stock_data 
+                            SET daily_return = ?, z_score = ?
+                            WHERE ticker = ? AND date = ?
+                        ''', updates_needed)
+                        conn.commit()
+                    logger.info(f"Successfully updated {len(updates_needed)} records for {tick}")
+                else:
+                    logger.info(f"No NULL values found to fix for {tick}")
+            
+            logger.info("NULL value fixes completed")
+            return True
+            
+        except Exception as e:
+            logger.error(f"Error fixing NULL values: {e}")
+            return False
+
     def run_daily_updates(self):
         """Run daily updates for all watchlist tickers"""
         watchlist = self.get_watchlist()
